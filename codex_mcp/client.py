@@ -768,7 +768,7 @@ class CodexAppServerClient:
         effective_model = model or meta.get("model")
         effective_effort = reasoning_effort or meta.get("reasoning_effort")
         effective_sandbox = meta.get("sandbox")
-        sandbox_type = {"read-only": "readOnly", "workspace-write": "workspaceWrite"}[sandbox]
+        sandbox_type = {"read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}[sandbox]
 
         event_queue: Queue[dict[str, Any] | None] = Queue()
         with self._state_lock:
@@ -785,7 +785,10 @@ class CodexAppServerClient:
                 "input": [{"type": "text", "text": prompt}],
             }
             if thread_id or cwd != meta.get("cwd") or effective_sandbox not in {sandbox, sandbox_type}:
-                policy = {"type": sandbox_type, "networkAccess": False}
+                if sandbox_type == "dangerFullAccess":
+                    policy = {"type": sandbox_type}
+                else:
+                    policy = {"type": sandbox_type, "networkAccess": os.environ.get("CODEX_MCP_NETWORK", "").strip().lower() in {"1", "true", "yes"}}
                 if sandbox_type == "workspaceWrite":
                     policy.update(writableRoots=[], excludeTmpdirEnvVar=False, excludeSlashTmp=False)
                 turn_params.update(sandboxPolicy=policy, cwd=cwd, approvalPolicy="never")
@@ -1023,8 +1026,11 @@ class CodexAppServerClient:
         external_route: tuple[dict[str, Any], str] | None = None,
         enable_tools: bool = False,
     ) -> tuple[dict[str, Any], threading.Event, object]:
-        if sandbox not in {"read-only", "workspace-write"}:
-            raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
+        allowed = {"read-only", "workspace-write"}
+        if os.environ.get("CODEX_MCP_ALLOW_FULL_ACCESS", "").strip().lower() in {"1", "true", "yes"}:
+            allowed.add("danger-full-access")
+        if sandbox not in allowed:
+            raise ValueError(f"sandbox must be one of {sorted(allowed)}.")
         if cwd is None or not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
         defaults = read_codex_defaults()

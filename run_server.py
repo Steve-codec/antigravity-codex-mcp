@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -122,7 +123,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "sandbox": {
                     "type": "string",
-                    "enum": ["workspace-write", "read-only"],
+                    "enum": ["workspace-write", "read-only"] + (["danger-full-access"] if os.environ.get("CODEX_MCP_ALLOW_FULL_ACCESS", "").strip().lower() in {"1", "true", "yes"} else []),
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for rework/follow-up."},
@@ -157,7 +158,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "sandbox": {
                     "type": "string",
-                    "enum": ["workspace-write", "read-only"],
+                    "enum": ["workspace-write", "read-only"] + (["danger-full-access"] if os.environ.get("CODEX_MCP_ALLOW_FULL_ACCESS", "").strip().lower() in {"1", "true", "yes"} else []),
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string"},
