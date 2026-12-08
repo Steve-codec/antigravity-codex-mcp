@@ -1367,6 +1367,53 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client.manage_providers.assert_called_once_with(action="list", provider_id=None, enabled=None, provider=None)
         client.manage_settings.assert_called_once_with(action="get", values=None)
 
+    def test_quota_header_labels_windows_by_duration(self) -> None:
+        cases = (
+            (
+                {
+                    "primary": {"remaining_percent": 68, "used_percent": 32, "window_minutes": 10080},
+                    "secondary": None,
+                },
+                "[Codex Quota | Weekly Remaining: 68%]",
+            ),
+            (
+                {
+                    "primary": {"remaining_percent": 95, "used_percent": 5, "window_minutes": 300},
+                    "secondary": {"remaining_percent": 66, "used_percent": 34, "window_minutes": 10080},
+                },
+                "[Codex Quota | 5h Remaining: 95% | Weekly Remaining: 66%]",
+            ),
+            (
+                {
+                    "primary": {"remaining_percent": 80, "used_percent": 20, "window_minutes": 1440},
+                    "secondary": {"remaining_percent": 50, "used_percent": 50, "window_minutes": 180},
+                },
+                "[Codex Quota | 1d Remaining: 80% | 3h Remaining: 50%]",
+            ),
+            (
+                {
+                    "primary": {"remaining_percent": 75, "used_percent": 25, "window_minutes": 90},
+                    "secondary": None,
+                },
+                "[Codex Quota | 90m Remaining: 75%]",
+            ),
+            (
+                {
+                    "primary": {"remaining_percent": 90, "used_percent": 10, "window_minutes": 0},
+                    "secondary": {"remaining_percent": 60, "used_percent": 40},
+                },
+                "[Codex Quota | 5h Remaining: 90% | Weekly Remaining: 60%]",
+            ),
+            (
+                {"primary": None, "secondary": None},
+                "[Codex Quota | Unavailable]",
+            ),
+        )
+        for data, expected_header in cases:
+            with self.subTest(expected=expected_header):
+                rendered = run_server._format_tool_output("codex_app_quota", data)
+                self.assertEqual(rendered.splitlines()[0], expected_header)
+
     def test_doctor_cli_prints_json_and_returns_health_status(self) -> None:
         for ok in (True, False):
             with (

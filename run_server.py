@@ -412,6 +412,22 @@ def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
     return bounded
 
 
+def _quota_window_label(win: dict[str, Any], fallback: str) -> str:
+    """Derive a human-readable window label from window_minutes."""
+    mins = win.get("window_minutes")
+    if isinstance(mins, bool) or not isinstance(mins, int) or mins <= 0:
+        return fallback
+    if mins == 300:
+        return "5h"
+    if mins == 10080:
+        return "Weekly"
+    if mins % 1440 == 0:
+        return f"{mins // 1440}d"
+    if mins % 60 == 0:
+        return f"{mins // 60}h"
+    return f"{mins}m"
+
+
 def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
     if tool_name in {"codex_list_models", "codex_app_models"}:
         header = (
@@ -435,9 +451,12 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         status = "OK" if data.get("ok") else "DEGRADED"
         header = f"[Codex Health: {status} | Protocol: {data.get('protocol') or 'official'} | Auth: {data.get('auth_mode') or 'unknown'}]"
     elif tool_name == "codex_app_quota":
-        p = (data.get("primary") or {}).get("remaining_percent")
-        s = (data.get("secondary") or {}).get("remaining_percent")
-        header = f"[Codex Quota | 5h Remaining: {p}% | Weekly Remaining: {s}%]"
+        parts = [
+            f"{_quota_window_label(win, fallback)} Remaining: {win.get('remaining_percent')}%"
+            for key, fallback in (("primary", "5h"), ("secondary", "Weekly"))
+            if isinstance((win := data.get(key)), dict)
+        ]
+        header = f"[Codex Quota | {' | '.join(parts)}]" if parts else "[Codex Quota | Unavailable]"
     elif tool_name == "codex_app_providers":
         if data.get("action") == "fetch_models":
             header = f"[Codex Providers Action: fetch_models | Models: {data.get('count', len(data.get('models') or []))}]"

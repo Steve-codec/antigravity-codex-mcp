@@ -201,6 +201,7 @@ body { padding: clamp(10px, 2vw, 20px); }
 .health-val { color: var(--fg-text); text-align: right; overflow-wrap: anywhere; }
 
 .quota-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.quota-grid.single { grid-template-columns: 1fr; }
 .quota-item {
   display: flex; align-items: center; gap: 13px; padding: 12px 14px;
   border-radius: var(--fg-radius-sm);
@@ -722,6 +723,28 @@ function formatResetLabel(resetsAt?: number | null, isWeekly = false): string {
   return t("quotaResetAt", { time: stamp });
 }
 
+function describeQuotaWindow(
+  win: QuotaWindow,
+  fallbackSlot: "primary" | "secondary",
+): { label: string; isLongWindow: boolean } {
+  const mins = Number(win.window_minutes) || 0;
+  if (mins === 300) return { label: t("quota5h"), isLongWindow: false };
+  if (mins === 10080) return { label: t("quotaWeekly"), isLongWindow: true };
+  if (mins > 0) {
+    const isLongWindow = mins >= 1440;
+    if (mins >= 1440 && mins % 1440 === 0) {
+      return { label: t("quotaWindowDays", { n: mins / 1440 }), isLongWindow };
+    }
+    if (mins >= 60 && mins % 60 === 0) {
+      return { label: t("quotaWindowHours", { n: mins / 60 }), isLongWindow };
+    }
+    return { label: t("quotaWindowMins", { n: mins }), isLongWindow };
+  }
+  return fallbackSlot === "secondary"
+    ? { label: t("quotaWeekly"), isLongWindow: true }
+    : { label: t("quota5h"), isLongWindow: false };
+}
+
 function renderQuotaWindow(label: string, win: QuotaWindow | null | undefined, isWeekly: boolean): string {
   if (!win) return "";
   const rem = Math.max(0, Math.min(100, win.remaining_percent));
@@ -837,6 +860,9 @@ function renderQuotaCard(): string {
   }
   const plan = (q.plan_type || "ChatGPT").toUpperCase();
   const credits = q.reset_credits_available ? t("quotaCredits", { n: q.reset_credits_available }) : "";
+  const windows: Array<{ win: QuotaWindow; slot: "primary" | "secondary" }> = [];
+  if (q.primary) windows.push({ win: q.primary, slot: "primary" });
+  if (q.secondary) windows.push({ win: q.secondary, slot: "secondary" });
   return `
     <section class="fg-shell section">
       <div class="section-head">
@@ -847,9 +873,13 @@ function renderQuotaCard(): string {
           ${refreshBtn}
         </div>
       </div>
-      <div class="quota-grid">
-        ${renderQuotaWindow(t("quota5h"), q.primary, false)}
-        ${renderQuotaWindow(t("quotaWeekly"), q.secondary, true)}
+      <div class="quota-grid${windows.length === 1 ? " single" : ""}">
+        ${windows
+          .map(({ win, slot }) => {
+            const meta = describeQuotaWindow(win, slot);
+            return renderQuotaWindow(meta.label, win, meta.isLongWindow);
+          })
+          .join("")}
       </div>
       ${dsBlock}
       ${credits ? `<div class="quota-meta"><span>${escapeHtml(credits)}</span></div>` : ""}
