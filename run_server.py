@@ -253,10 +253,18 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_open_status",
-        "description": "Open the minimalist right-pane Codex execution status monitor showing only live task progress and steps.",
+        "description": (
+            "Open or focus the minimalist right-pane Codex execution status monitor showing live multi-turn "
+            "task progress and session history. Optionally pass thread_id, session_key, or project to focus a session."
+        ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "thread_id": {"type": "string", "description": "Optional Codex/external thread_id to focus in the sidebar."},
+                "session_key": {"type": "string", "description": "Optional session_key tag to focus in the sidebar."},
+                "project": {"type": "string", "description": "Optional project name to focus in the sidebar."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 60},
+            },
             "additionalProperties": False,
         },
         "annotations": {
@@ -500,6 +508,16 @@ def _require_str(args: dict[str, Any], key: str) -> str:
     return val
 
 
+def _optional_str(args: dict[str, Any], key: str) -> str | None:
+    raw = args.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"Parameter '{key}' must be a string.")
+    text = raw.strip()
+    return text or None
+
+
 def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     raw = args.get("timeout_sec")
     if raw is None:
@@ -589,7 +607,22 @@ def _call_tool(
             raise ValueError("Parameter 'limit' must be an integer between 1 and 200.")
         else:
             limit = raw_limit
-        return client.get_telemetry(limit=limit)
+        snapshot = client.get_telemetry(limit=limit)
+        if name == "codex_open_status":
+            focus = {
+                k: v
+                for k, v in (
+                    ("thread_id", _optional_str(args, "thread_id")),
+                    ("session_key", _optional_str(args, "session_key")),
+                    ("project", _optional_str(args, "project")),
+                )
+                if v
+            }
+            if focus:
+                payload = dict(snapshot)
+                payload["focus"] = focus
+                return payload
+        return snapshot
     if name == "codex_clear_telemetry":
         return client.clear_telemetry()
     if name == "codex_app_health":

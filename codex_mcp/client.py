@@ -44,6 +44,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SYNC_WAIT_SEC = 120.0
 MAX_SAFE_WAIT_SEC = 150.0
 MAX_FINISHED_JOBS = 200
+SESSION_TTL_SEC = 86_400
+MAX_PERSISTED_SESSIONS = 80
 
 
 def _is_temp_ask_cwd(cwd: str | None) -> bool:
@@ -115,6 +117,8 @@ class CodexAppServerClient:
         self._thread_queues: dict[str, Queue[dict[str, Any] | None]] = {}
         self._threads: dict[str, dict[str, Any]] = {}
         self._session_threads: dict[str, str] = {}
+        self._session_meta: dict[str, dict[str, Any]] = {}
+        self._loaded_sessions_path: Path | None = None
         self._thread_locks: dict[str, threading.Lock] = {}
         self._thread_lock_users: dict[str, int] = {}
         self._stderr_tail: deque[str] = deque(maxlen=60)
@@ -197,6 +201,67 @@ class CodexAppServerClient:
             assert cwd is not None
             canonical_cwd = os.path.normcase(os.path.realpath(_git_root(cwd) or cwd))
         return f"{provider_id}|{canonical_cwd}|{session_key.strip()}"
+
+    def _resolve_sessions_path(self) -> Path:
+        env = os.environ.get("CODEX_SESSIONS_FILE", "").strip()
+        return Path(env) if env else (self.telemetry.path.parent / "codex-mcp-sessions.json")
+
+    def _ensure_sessions_loaded_locked(self) -> None:
+        target = self._resolve_sessions_path()
+        if self._loaded_sessions_path == target:
+            return
+        switching = self._loaded_sessions_path is not None
+        self._loaded_sessions_path = target
+        if switching:
+            self._session_threads.clear()
+            self._session_meta.clear()
+        if not target.is_file():
+            return
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        entries = raw.get("sessions") if isinstance(raw, dict) else None
+        if not isinstance(entries, dict):
+            return
+        now = time.time()
+        for sk, meta in entries.items():
+            if not isinstance(sk, str) or not isinstance(meta, dict):
+                continue
+            tid = meta.get("thread_id")
+            if not isinstance(tid, str) or not tid:
+                continue
+            updated_at = float(meta.get("updated_at") or 0.0)
+            if updated_at and (now - updated_at) > SESSION_TTL_SEC:
+                continue
+            self._session_threads.setdefault(sk, tid)
+            self._session_meta.setdefault(
+                sk,
+                {
+                    "thread_id": tid,
+                    "updated_at": updated_at,
+                    "ephemeral": bool(meta.get("ephemeral", True)),
+                },
+            )
+
+    def _save_sessions_locked(self) -> None:
+        target = self._resolve_sessions_path()
+        self._loaded_sessions_path = target
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            ordered = sorted(
+                self._session_meta.items(),
+                key=lambda kv: float(kv[1].get("updated_at") or 0.0),
+            )
+            trimmed = dict(ordered[-MAX_PERSISTED_SESSIONS:])
+            tmp = target.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"version": 1, "sessions": trimmed}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            tmp.replace(target)
+        except OSError:
+            pass
 
     def _build_env(self) -> dict[str, str]:
         if self._allow_api_key():
@@ -987,19 +1052,24 @@ class CodexAppServerClient:
             if normalized_session_key
             else None
         )
+        auto_reused_session = False
         if not thread_id and scope_key:
             with self._state_lock:
+                self._ensure_sessions_loaded_locked()
                 candidate = self._session_threads.get(scope_key)
                 if candidate:
-                    still_active = (
-                        self.providers.has_thread(candidate)
-                        if candidate.startswith("ext-")
-                        else candidate in self._threads
-                    )
+                    if candidate.startswith("ext-"):
+                        still_active = self.providers.has_thread(candidate)
+                    else:
+                        meta = self._session_meta.get(scope_key) or {}
+                        still_active = (candidate in self._threads) or (not meta.get("ephemeral", True))
                     if still_active:
                         thread_id = candidate
+                        auto_reused_session = True
                     else:
                         self._session_threads.pop(scope_key, None)
+                        self._session_meta.pop(scope_key, None)
+                        self._save_sessions_locked()
 
         job: dict[str, Any] = {
             "job_id": job_id, "tool": tool, "status": "running", "cwd": cwd, "sandbox": sandbox,
@@ -1099,14 +1169,36 @@ class CodexAppServerClient:
                                 cancel_check=is_cancelled,
                             )
                         else:
-                            result = self._execute_turn(
-                                prompt=prompt, cwd=cwd, sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
-                                thread_id=thread_id, session_key=normalized_session_key, timeout_sec=timeout_sec,
-                                progress_cb=on_progress, milestone_cb=on_milestone, cancel_check=is_cancelled,
-                            )
+                            try:
+                                result = self._execute_turn(
+                                    prompt=prompt, cwd=cwd, sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
+                                    thread_id=thread_id, session_key=normalized_session_key, timeout_sec=timeout_sec,
+                                    progress_cb=on_progress, milestone_cb=on_milestone, cancel_check=is_cancelled,
+                                )
+                            except RuntimeError as exc:
+                                if auto_reused_session and scope_key and "could not be resumed" in str(exc).lower() and not is_cancelled():
+                                    with self._state_lock:
+                                        self._session_threads.pop(scope_key, None)
+                                        self._session_meta.pop(scope_key, None)
+                                        self._save_sessions_locked()
+                                    result = self._execute_turn(
+                                        prompt=prompt, cwd=cwd, sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
+                                        thread_id=None, session_key=normalized_session_key, timeout_sec=timeout_sec,
+                                        progress_cb=on_progress, milestone_cb=on_milestone, cancel_check=is_cancelled,
+                                    )
+                                else:
+                                    raise
                         if scope_key and isinstance(result.get("thread_id"), str):
+                            resolved_tid = result["thread_id"]
                             with self._state_lock:
-                                self._session_threads[scope_key] = result["thread_id"]
+                                self._ensure_sessions_loaded_locked()
+                                self._session_threads[scope_key] = resolved_tid
+                                self._session_meta[scope_key] = {
+                                    "thread_id": resolved_tid,
+                                    "updated_at": time.time(),
+                                    "ephemeral": False if resolved_tid.startswith("ext-") else (not self._persist_threads()),
+                                }
+                                self._save_sessions_locked()
                         if normalized_session_key:
                             result.setdefault("session_key", normalized_session_key)
                         if mode == "task":
@@ -1271,9 +1363,13 @@ class CodexAppServerClient:
     def _drop_session_mappings_locked(self, thread_ids: set[str]) -> None:
         if not thread_ids:
             return
+        self._ensure_sessions_loaded_locked()
         stale_keys = [k for k, tid in self._session_threads.items() if tid in thread_ids]
         for k in stale_keys:
             self._session_threads.pop(k, None)
+            self._session_meta.pop(k, None)
+        if stale_keys:
+            self._save_sessions_locked()
 
     def manage_threads(
         self, action: str, thread_id: str | None = None, project: str | None = None,

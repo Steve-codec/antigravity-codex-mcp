@@ -3,6 +3,24 @@
 本文件记录 `antigravity-codex-mcp` 的所有重要版本变更。
 <!-- 请统一使用简体中文编写更新日志，GitHub Release 工作流会自动提取对应 `## [x.y.z]` 章节作为发布说明 -->
 
+## [3.3.0] - 2026-12-08
+
+### 新增
+- **跨引擎逻辑会话合并与重启持久化（`ui/src/shared.ts`、`codex_mcp/providers.py`、`codex_mcp/client.py`）**：
+  - 将「官方 Codex 编码 → DeepSeek 审校 → Codex 返工」同一项目与 `session_key` 的跨引擎多轮调用合并为同一逻辑会话；轮次芯片自动标出来源（如 `#1 Codex ✓`、`#2 DS ✓`）。
+  - 持久化最近 24 小时内的外部模型源 `ext-*` 会话消息（`codex-mcp-ext-sessions.json`）与 `session_key` 会话映射（`codex-mcp-sessions.json`），刷新 MCP 服务后多轮续聊不断线；若旧官方线程不可恢复则自动透明重建新线程。
+- **右侧监控面板体验全面升级（`ui/src/sidebar.ts`）**：
+  - 修复活跃任务按耗时倒序导致的界面卡死问题（`TelemetryStore` 改为按 `last_activity_mono` 活跃排序），新增 `codex_open_status` 可选 `thread_id`/`session_key`/`project` 聚焦参数与多轮切换条（`#sb-turn-strip`）。
+  - 实现**粘性自动跟随**（防止多任务并发时视图来回横跳）、多项目下拉筛选、自适应轮询（运行中 1000ms 高刷 / 空闲 3500ms 节能），以及提示词/轻 Markdown 摘要的点击展开与收起。
+- **大盘 Hero 卡片与分组时间线齐平（`ui/src/dashboard.ts`）**：
+  - 概览页顶部 Hero 实时卡片补齐模型源徽标、模型/推理强度、项目、 `#session_key`、轮次统计与工具次数，并新增直达**中断**按钮。
+  - 时间线「按会话」视图接入同一套跨引擎逻辑会话分组，支持在分组卡片内同时展现实时运行轮次与混合引擎徽标。
+
+### 优化
+- **Windows CRLF/LF 编辑容错与流式进度反馈（`codex_mcp/agent_tools.py`、`codex_mcp/providers.py`）**：
+  - `_edit_file` 在精确匹配未命中时自动执行 LF 归一化匹配并保留原文件换行风格写回，消除 Windows 仓库编辑失败重试。
+  - 流式思考与生成阶段定期推送累计输出字符数到进度条（每 0.6s 节流更新）。
+
 ## [3.2.0] - 2026-12-05
 
 ### 新增

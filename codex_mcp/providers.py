@@ -22,6 +22,8 @@ from codex_mcp.agent_tools import build_agent_system_prompt, execute_workspace_t
 
 _PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _RESERVED_PROVIDER_IDS = frozenset({"codex", "openai", "official"})
+SESSION_TTL_SEC = 86_400
+MAX_PERSISTED_EXT_THREADS = 40
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "deepseek": {
@@ -430,11 +432,60 @@ class ProviderStore:
 class ProviderManager:
     """Routes namespaced model calls to configured OpenAI-compatible HTTP providers."""
 
-    def __init__(self, store: ProviderStore | None = None, telemetry: Any = None) -> None:
+    def __init__(
+        self,
+        store: ProviderStore | None = None,
+        telemetry: Any = None,
+        sessions_path: Path | None = None,
+    ) -> None:
         self.store = store or ProviderStore()
         self.telemetry = telemetry
+        env_ext = os.environ.get("CODEX_EXT_SESSIONS_FILE", "").strip()
+        self.sessions_path = sessions_path or (
+            Path(env_ext) if env_ext else (self.store.path.parent / "codex-mcp-ext-sessions.json")
+        )
         self._lock = threading.Lock()
         self._threads: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            self._load_threads_locked()
+
+    def _load_threads_locked(self) -> None:
+        if not self.sessions_path.is_file():
+            return
+        try:
+            raw = json.loads(self.sessions_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        items = raw.get("threads") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            return
+        now = time.time()
+        restored: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            tid = item.get("thread_id")
+            if not isinstance(tid, str) or not tid.startswith("ext-"):
+                continue
+            last_used = float(item.get("last_used") or 0.0)
+            if last_used and (now - last_used) > SESSION_TTL_SEC:
+                continue
+            restored[tid] = item
+        self._threads = restored
+
+    def _save_threads_locked(self) -> None:
+        try:
+            self.sessions_path.parent.mkdir(parents=True, exist_ok=True)
+            items = sorted(self._threads.values(), key=lambda x: float(x.get("last_used") or 0.0))
+            trimmed = items[-MAX_PERSISTED_EXT_THREADS:]
+            tmp = self.sessions_path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"version": 1, "threads": trimmed}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            tmp.replace(self.sessions_path)
+        except OSError:
+            pass
 
     def list_public_state(self) -> dict[str, Any]:
         return {
@@ -524,7 +575,10 @@ class ProviderManager:
 
     def close_thread(self, thread_id: str) -> bool:
         with self._lock:
-            return self._threads.pop(thread_id, None) is not None
+            removed = self._threads.pop(thread_id, None) is not None
+            if removed:
+                self._save_threads_locked()
+            return removed
 
     def close_project_threads(self, project: str) -> list[str]:
         target = (project or "").strip()
@@ -534,6 +588,8 @@ class ProviderManager:
             matched = [tid for tid, meta in self._threads.items() if (meta.get("project") or "") == target]
             for tid in matched:
                 self._threads.pop(tid, None)
+            if matched:
+                self._save_threads_locked()
             return matched
 
     def _build_headers(self, api_key: str, extra: dict[str, str] | None = None, *, json_body: bool = False) -> dict[str, str]:
@@ -945,6 +1001,9 @@ class ProviderManager:
             round_content: list[str] = []
             round_usage: dict[str, Any] | None = None
             tc_acc: dict[int, dict[str, Any]] = {}
+            reasoning_chars = 0
+            content_chars = 0
+            last_prog_mono = time.monotonic()
             include_stream_opts = True
             current_tools = active_tools
             current_msgs = req_messages
@@ -1048,21 +1107,33 @@ class ProviderManager:
                         r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
                         if isinstance(r_chunk, str) and r_chunk:
                             round_reasoning.append(r_chunk)
+                            reasoning_chars += len(r_chunk)
+                            now_p = time.monotonic()
                             if not seen_reasoning:
                                 seen_reasoning = True
+                                last_prog_mono = now_p
                                 if progress_cb:
                                     progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"{pname} reasoning")
                                 if milestone_cb:
                                     milestone_cb("reasoning", f"{pname} reasoning")
+                            elif progress_cb and (now_p - last_prog_mono) >= 0.6:
+                                last_prog_mono = now_p
+                                progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"{pname} reasoning ({reasoning_chars} chars)…")
                         c_chunk = delta.get("content")
                         if isinstance(c_chunk, str) and c_chunk:
                             round_content.append(c_chunk)
+                            content_chars += len(c_chunk)
+                            now_p = time.monotonic()
                             if not seen_content and not current_tools:
                                 seen_content = True
+                                last_prog_mono = now_p
                                 if progress_cb:
                                     progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"streaming from {pname}")
                                 if milestone_cb:
                                     milestone_cb("agentMessage", f"Streaming {model_id}")
+                            elif progress_cb and (now_p - last_prog_mono) >= 0.6:
+                                last_prog_mono = now_p
+                                progress_cb(tid, None, namespaced_model, effort_label, "inProgress", f"{pname} generating ({content_chars} chars)…")
                         tc_list = delta.get("tool_calls")
                         if isinstance(tc_list, list):
                             for tc in tc_list:
@@ -1224,6 +1295,7 @@ class ProviderManager:
                 "last_used": time.time(),
                 "turn_count": (prev_meta.get("turn_count") or 0) + 1 if thread_id else 1,
             }
+            self._save_threads_locked()
 
         result: dict[str, Any] = {
             "status": "completed",

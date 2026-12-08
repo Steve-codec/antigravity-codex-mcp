@@ -5,6 +5,7 @@ import { renderLightMarkdown } from "./markdown.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import {
   applyThemeFromContext,
+  buildThreadToSessionMap,
   CODEX_MARK_SVG,
   copyWithFeedback,
   escapeHtml,
@@ -24,6 +25,8 @@ import {
   renderStepsStrip,
   renderTokenBreakdown,
   renderTokenVial,
+  resolveLogicalSessionId,
+  resolveRecordProject,
   SHIELD_SVG,
   shortCwd,
   showToast,
@@ -123,6 +126,8 @@ body { padding: clamp(10px, 2vw, 20px); }
   white-space: normal; overflow-wrap: anywhere; word-break: break-word;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
+.orb-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.orb-ctx:empty { display: none; }
 
 .dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
 .dot-pill {
@@ -589,11 +594,15 @@ function renderShell(): void {
                     <span class="orb-title" id="orb-title">${escapeHtml(t("orbIdle"))}</span>
                     <span class="phase-chip" id="orb-phase-chip"></span>
                   </span>
-                  <span class="orb-pct mono tabular" id="orb-pct"></span>
+                  <span class="controls">
+                    <span class="orb-pct mono tabular" id="orb-pct"></span>
+                    <span id="orb-actions"></span>
+                  </span>
                 </div>
                 <div class="orb-sub" id="orb-sub">${escapeHtml(t("orbIdleSub"))}</div>
               </div>
             </div>
+            <div class="orb-ctx" id="orb-ctx"></div>
             <div id="orb-progress"></div>
             <div id="orb-steps"></div>
             <div class="orb-hero-foot mono tabular" id="orb-foot"></div>
@@ -1036,7 +1045,9 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const titleEl = document.getElementById("orb-title");
   const chipEl = document.getElementById("orb-phase-chip");
   const pctEl = document.getElementById("orb-pct");
+  const actionsEl = document.getElementById("orb-actions");
   const subEl = document.getElementById("orb-sub");
+  const ctxEl = document.getElementById("orb-ctx");
   const progEl = document.getElementById("orb-progress");
   const stepsEl = document.getElementById("orb-steps");
   const footEl = document.getElementById("orb-foot");
@@ -1049,6 +1060,42 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
       chipEl.style.background = `color-mix(in srgb, ${tone} 12%, transparent)`;
     } else {
       chipEl.hidden = true;
+    }
+  }
+  if (actionsEl) {
+    actionsEl.innerHTML =
+      primary && primary.job_id
+        ? `<button type="button" class="btn btn-sm btn-danger" data-cancel="${escapeHtml(primary.job_id)}">${escapeHtml(t("cancel"))}</button>`
+        : "";
+  }
+
+  const displayRec = primary || lastHistory || null;
+  if (ctxEl) {
+    if (displayRec) {
+      const combined = [...(snapshot?.active_calls || []), ...(snapshot?.history || [])];
+      const tMap = buildThreadToSessionMap(combined);
+      const targetSid = resolveLogicalSessionId(displayRec, tMap);
+      const sameSessionCount = combined.filter((r) => resolveLogicalSessionId(r, tMap) === targetSid).length;
+      const projRaw = resolveRecordProject(displayRec);
+      const effortPart =
+        displayRec.reasoning_effort && displayRec.reasoning_effort !== "unknown" ? ` · ${displayRec.reasoning_effort}` : "";
+      const modelPill = displayRec.model
+        ? `<span class="pill pill-mono">${escapeHtml(displayRec.model + effortPart)}</span>`
+        : "";
+      const projPill = projRaw ? `<span class="pill pill-proj">${escapeHtml(projRaw)}</span>` : "";
+      const sessPill = displayRec.session_key
+        ? `<span class="pill pill-sess mono">#${escapeHtml(displayRec.session_key)}</span>`
+        : "";
+      const turnsPill =
+        sameSessionCount > 1
+          ? `<span class="pill pill-mono">${escapeHtml(t("sbTurnsCount", { n: sameSessionCount }))}</span>`
+          : "";
+      const toolCountPill = displayRec.tool_calls_count
+        ? `<span class="pill mono">${escapeHtml(t("toolCallsCount", { n: displayRec.tool_calls_count }))}</span>`
+        : "";
+      ctxEl.innerHTML = `${renderProviderBadge(displayRec.provider, displayRec.provider_kind)}${modelPill}${projPill}${sessPill}${turnsPill}${toolCountPill}`;
+    } else {
+      ctxEl.innerHTML = "";
     }
   }
 
@@ -1468,12 +1515,31 @@ function renderTimeline(): void {
     if (select.innerHTML !== currentOpts) select.innerHTML = currentOpts;
   }
 
+  const activeMatching = (snapshot.active_calls || []).filter((rec) => {
+    const recProj = resolveProjectLabel(rec.project, rec.cwd) || "__general__";
+    if (projectFilter && recProj !== projectFilter) return false;
+    if (providerFilter !== "all" && resolveSourceKind(rec.provider, rec.provider_kind) !== providerFilter) return false;
+    if (modelFilter && rec.model !== modelFilter) return false;
+    if (typeFilter === "task" && !rec.tool.includes("task")) return false;
+    if (typeFilter === "ask" && rec.tool !== "codex_ask") return false;
+    if (typeFilter === "failed" || typeFilter === "files") return false;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return [rec.prompt_preview, rec.model, rec.project || "", rec.session_key || "", rec.thread_id || "", rec.cwd]
+      .join(" ")
+      .toLowerCase()
+      .includes(q);
+  });
+
   const filtered = getFilteredHistory();
+  const groupedSource = historyView === "grouped" ? [...activeMatching, ...filtered] : filtered;
+  const threadToSessionMap = buildThreadToSessionMap(groupedSource);
+
   const countEl = document.getElementById("history-count");
   if (countEl) countEl.textContent = t("timelineCount", { shown: filtered.length, total: snapshot.history.length });
 
   const emptyEl = document.getElementById("history-empty");
-  if (emptyEl) emptyEl.hidden = filtered.length > 0;
+  if (emptyEl) emptyEl.hidden = groupedSource.length > 0;
 
   const listSig = JSON.stringify([
     historyView,
@@ -1482,13 +1548,19 @@ function renderTimeline(): void {
     providerFilter,
     modelFilter,
     typeFilter,
-    filtered.map((r) => [r.call_id, r.status, expandedCallIds.has(r.call_id), expandedGroupIds.has(r.thread_id || r.call_id)]),
+    groupedSource.map((r) => [
+      r.call_id,
+      r.status,
+      r.steps?.length || 0,
+      expandedCallIds.has(r.call_id),
+      expandedGroupIds.has(resolveLogicalSessionId(r, threadToSessionMap)),
+    ]),
   ]);
 
   if (historyView === "grouped") {
     const groups = new Map<string, TelemetryRecord[]>();
-    for (const rec of filtered) {
-      const key = rec.thread_id || rec.call_id;
+    for (const rec of groupedSource) {
+      const key = resolveLogicalSessionId(rec, threadToSessionMap);
       const arr = groups.get(key);
       if (arr) arr.push(rec);
       else groups.set(key, [rec]);
@@ -1502,18 +1574,28 @@ function renderTimeline(): void {
           const open = expandedGroupIds.has(gid);
           const proj = resolveProjectLabel(latest.project, latest.cwd);
           const sessionTag = recs.find((r) => r.session_key)?.session_key;
-          const totalDur = recs.reduce((acc, r) => acc + (r.duration_ms || 0), 0);
+          const totalDur = recs.reduce((acc, r) => acc + (r.elapsed_ms || r.duration_ms || 0), 0);
           const totalTok = recs.reduce((acc, r) => acc + (r.token_usage?.total_tokens || 0), 0);
+          const anyRunning = recs.some((r) => r.status === "running");
           const allOk = recs.every((r) => r.status === "completed");
+          const seenSrc = new Set<string>();
+          const srcBadges: string[] = [];
+          for (const r of recs) {
+            const k = `${resolveSourceKind(r.provider, r.provider_kind)}:${r.provider || "codex"}`;
+            if (!seenSrc.has(k)) {
+              seenSrc.add(k);
+              srcBadges.push(renderProviderBadge(r.provider, r.provider_kind));
+            }
+          }
           return `
           <details class="hist-row" data-group-id="${escapeHtml(gid)}" ${open ? "open" : ""}>
             <summary>
               <div class="call-head">
                 <div class="controls">
-                  <span class="pill ${allOk ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(t("threadGroupCalls", { n: recs.length }))}</span>
+                  <span class="pill ${anyRunning ? "pill-accent" : allOk ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(t("threadGroupCalls", { n: recs.length }))}${anyRunning ? ` · ${escapeHtml(t("sbLiveDot"))}` : ""}</span>
                   ${proj ? `<span class="pill pill-proj">${escapeHtml(proj)}</span>` : ""}
                   ${sessionTag ? `<span class="pill pill-sess mono">#${escapeHtml(sessionTag)}</span>` : ""}
-                  ${renderProviderBadge(latest.provider, latest.provider_kind)}
+                  ${srcBadges.join("")}
                   ${renderModelBadge(latest.model)}
                 </div>
                 <div class="controls mono tabular call-meta">
@@ -1528,24 +1610,26 @@ function renderTimeline(): void {
               <div class="thread-group-turns">
                 ${recs
                   .map((rec, idx) => {
+                    const isTurnRunning = rec.status === "running";
                     const ok = rec.status === "completed";
                     return `
                   <div class="turn-subcard" data-call-id="${escapeHtml(rec.call_id)}">
                     <div class="call-head">
                       <div class="controls">
-                        <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>#${recs.length - idx} · ${escapeHtml(rec.tool)}</span>
+                        <span class="pill ${isTurnRunning ? "pill-accent" : ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>#${recs.length - idx} · ${escapeHtml(rec.tool)}</span>
+                        ${renderProviderBadge(rec.provider, rec.provider_kind)}
                         ${renderModelBadge(rec.model)}
                         ${renderEffortPips(rec.reasoning_effort)}
                         ${rec.tool_calls_count ? `<span class="pill pill-mono">${escapeHtml(t("toolCallsCount", { n: rec.tool_calls_count }))}</span>` : ""}
                       </div>
                       <div class="controls mono tabular call-meta">
                         <span>${escapeHtml(formatClockTime(rec.timestamp))}</span>
-                        <span>${formatDuration(rec.duration_ms)}</span>
+                        <span>${formatDuration(rec.elapsed_ms || rec.duration_ms)}</span>
                         ${rec.token_usage ? `<span>${formatTokens(rec.token_usage.total_tokens)}</span>` : ""}
                       </div>
                     </div>
                     ${rec.prompt_preview ? `<p class="muted">${escapeHtml(rec.prompt_preview)}</p>` : ""}
-                    ${renderHistoryBody(rec)}
+                    ${isTurnRunning ? (rec.steps?.length ? renderStepsStrip(rec.steps, 5) : "") : renderHistoryBody(rec)}
                   </div>`;
                   })
                   .join("")}

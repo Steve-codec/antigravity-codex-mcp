@@ -66,13 +66,15 @@ class TelemetryStore:
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
+        now_mono = time.monotonic()
         entry: dict[str, Any] = {
             "call_id": call_id,
             "job_id": job_id,
             "tool": tool,
             "status": "running",
             "timestamp": now_dt.isoformat(timespec="seconds"),
-            "started_mono": time.monotonic(),
+            "started_mono": now_mono,
+            "last_activity_mono": now_mono,
             "provider": provider or "codex",
             "provider_kind": provider_kind or "official",
             "project": project or "",
@@ -95,6 +97,7 @@ class TelemetryStore:
             entry = self._active.get(call_id)
             if not entry:
                 return
+            entry["last_activity_mono"] = time.monotonic()
             if not self.include_content:
                 fields.pop("progress_note", None)
             for k, v in fields.items():
@@ -108,6 +111,7 @@ class TelemetryStore:
             entry = self._active.get(call_id)
             if entry is None:
                 return
+            entry["last_activity_mono"] = time.monotonic()
             steps: list[dict[str, str]] = entry["steps"]
             steps.append(
                 {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label}
@@ -233,11 +237,13 @@ class TelemetryStore:
                 snap = dict(entry)
                 snap["steps"] = [dict(step) for step in entry["steps"]]
                 started = snap.pop("started_mono", now_mono)
+                last_act = snap.pop("last_activity_mono", started)
                 snap["elapsed_ms"] = max(0, int((now_mono - started) * 1000))
+                snap["_sort_key"] = (float(last_act), float(started))
                 active_calls.append(snap)
             records = self._read_records_locked()
 
-        active_calls.sort(key=lambda x: x.get("elapsed_ms", 0), reverse=True)
+        active_calls.sort(key=lambda x: x.pop("_sort_key"), reverse=True)
 
         total_calls = len(records)
         success_count = 0

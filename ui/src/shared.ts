@@ -124,6 +124,11 @@ export interface TelemetrySnapshot {
   };
   history: TelemetryRecord[];
   quota?: QuotaPayload | null;
+  focus?: {
+    thread_id?: string | null;
+    session_key?: string | null;
+    project?: string | null;
+  } | null;
   defaults: {
     default_model?: string | null;
     default_reasoning_effort?: string | null;
@@ -321,6 +326,42 @@ export function shortCwd(cwd?: string | null): string {
 
 export function formatClockTime(timestamp: string): string {
   return timestamp.match(/T(\d\d:\d\d:\d\d)/)?.[1] || timestamp;
+}
+
+export function resolveRecordProject(rec: { project?: string; cwd?: string }): string {
+  const explicit = (rec.project || "").trim();
+  if (explicit) return explicit;
+  const raw = (rec.cwd || "").replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!raw) return "";
+  const base = raw.split("/").pop() || "";
+  return base && !base.startsWith("codex-mcp-ask-") ? base : "";
+}
+
+export function makeLogicalSessionKey(rec: { project?: string; cwd?: string; session_key?: string | null }): string | null {
+  const sk = (rec.session_key || "").trim();
+  if (!sk) return null;
+  const proj = resolveRecordProject(rec) || "_";
+  return `sess:${proj}:${sk}`;
+}
+
+export function buildThreadToSessionMap(records: TelemetryRecord[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const rec of records) {
+    const tid = (rec.thread_id || "").trim();
+    const skKey = makeLogicalSessionKey(rec);
+    if (tid && skKey && !map.has(tid)) {
+      map.set(tid, skKey);
+    }
+  }
+  return map;
+}
+
+export function resolveLogicalSessionId(rec: TelemetryRecord, threadToSessionMap: Map<string, string>): string {
+  const skKey = makeLogicalSessionKey(rec);
+  if (skKey) return skKey;
+  const tid = (rec.thread_id || "").trim();
+  if (tid) return threadToSessionMap.get(tid) || `thread:${tid}`;
+  return `call:${rec.call_id}`;
 }
 
 export function applyThemeFromContext(ctx: McpUiHostContext | undefined): void {

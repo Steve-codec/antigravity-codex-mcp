@@ -432,22 +432,49 @@ def _edit_file(
     _ensure_not_git_internal(root, target)
     if not target.is_file():
         raise FileNotFoundError(f"File does not exist: {path}")
-    original = target.read_text(encoding="utf-8", errors="replace")
+    with target.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+        original = fh.read()
+    has_crlf = "\r\n" in original
     count = original.count(old_text)
-    if count == 0:
-        raise ValueError(f"old_text was not found in {_rel_display(root, target)}")
-    if not replace_all and count > 1:
+    if count == 1 or (count > 1 and replace_all):
+        effective_new = (
+            new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+            if has_crlf and "\n" in new_text
+            else new_text
+        )
+        updated = original.replace(old_text, effective_new) if replace_all else original.replace(old_text, effective_new, 1)
+        replacements = count if replace_all else 1
+    elif count > 1:
         raise ValueError(
             f"old_text matched {count} times in {_rel_display(root, target)}; "
             "provide more surrounding context or pass replace_all=true"
         )
-    updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
-    target.write_text(updated, encoding="utf-8")
+    else:
+        norm_orig = original.replace("\r\n", "\n")
+        norm_old = old_text.replace("\r\n", "\n")
+        norm_count = norm_orig.count(norm_old)
+        if norm_count == 0:
+            raise ValueError(f"old_text was not found in {_rel_display(root, target)}")
+        if not replace_all and norm_count > 1:
+            raise ValueError(
+                f"old_text matched {norm_count} times in {_rel_display(root, target)}; "
+                "provide more surrounding context or pass replace_all=true"
+            )
+        norm_new = new_text.replace("\r\n", "\n")
+        updated_norm = (
+            norm_orig.replace(norm_old, norm_new)
+            if replace_all
+            else norm_orig.replace(norm_old, norm_new, 1)
+        )
+        updated = updated_norm.replace("\n", "\r\n") if has_crlf else updated_norm
+        replacements = norm_count if replace_all else 1
+    with target.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(updated)
     return json.dumps(
         {
             "ok": True,
             "path": _rel_display(root, target),
-            "replacements": count if replace_all else 1,
+            "replacements": replacements,
         },
         ensure_ascii=False,
     )

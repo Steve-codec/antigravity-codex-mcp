@@ -1414,6 +1414,40 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 rendered = run_server._format_tool_output("codex_app_quota", data)
                 self.assertEqual(rendered.splitlines()[0], expected_header)
 
+    def test_active_calls_sorted_by_latest_activity_and_status_focus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = codex_client.TelemetryStore(Path(tmp) / "telemetry.jsonl")
+            cid_a = store.start_call(
+                tool="codex_run_task", model="gpt-6.2-sol", reasoning_effort="medium",
+                sandbox="workspace-write", cwd=tmp, prompt="Task A", session_key="sess-a",
+            )
+            time.sleep(0.015)
+            cid_b = store.start_call(
+                tool="codex_ask", model="deepseek/deepseek-reasoner", reasoning_effort="reasoning",
+                sandbox="read-only", cwd=tmp, prompt="Task B", session_key="sess-b",
+            )
+            snap1 = store.get_snapshot(limit=10)
+            self.assertEqual([c["call_id"] for c in snap1["active_calls"]], [cid_b, cid_a])
+
+            time.sleep(0.015)
+            store.record_step(cid_a, "fileChange", "edit src/app.py")
+            snap2 = store.get_snapshot(limit=10)
+            self.assertEqual([c["call_id"] for c in snap2["active_calls"]], [cid_a, cid_b])
+
+            dummy_client = mock.Mock()
+            dummy_client.get_telemetry.return_value = snap2
+            res_empty = run_server.handle_message(
+                dummy_client,
+                {"method": "tools/call", "params": {"name": "codex_open_status", "arguments": {}}},
+            )
+            self.assertNotIn("focus", res_empty["structuredContent"])
+
+            res_focused = run_server.handle_message(
+                dummy_client,
+                {"method": "tools/call", "params": {"name": "codex_open_status", "arguments": {"session_key": "phase1", "project": "WXBot"}}},
+            )
+            self.assertEqual(res_focused["structuredContent"]["focus"], {"session_key": "phase1", "project": "WXBot"})
+
     def test_doctor_cli_prints_json_and_returns_health_status(self) -> None:
         for ok in (True, False):
             with (
@@ -2142,6 +2176,108 @@ class TestThirdPartyProvidersAndDeepSeek(unittest.TestCase):
                 client.run_task(prompt="edit", cwd=str(repo), model="relayjson/model-a")
 
             client.shutdown()
+
+    def test_edit_file_crlf_preservation_and_lf_fallback(self) -> None:
+        from codex_mcp.agent_tools import execute_workspace_tool
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "win_sample.py"
+            with target.open("w", encoding="utf-8", newline="") as fh:
+                fh.write("line1\r\nline2\r\nline3\r\n")
+
+            out, _, _ = execute_workspace_tool(
+                "edit_file",
+                {"path": "win_sample.py", "old_text": "line1\nline2", "new_text": "line1\nline2_updated"},
+                cwd=tmp,
+                sandbox="workspace-write",
+            )
+            self.assertTrue(json.loads(out)["ok"])
+            with target.open("rb") as fh:
+                raw = fh.read()
+            self.assertEqual(raw, b"line1\r\nline2_updated\r\nline3\r\n")
+
+    def test_session_and_ext_thread_persistence_across_restarts(self) -> None:
+        from codex_mcp.providers import ProviderManager, ProviderStore
+        from codex_mcp.settings import SettingsStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "proj"
+            repo.mkdir()
+
+            def build_client() -> codex_client.CodexAppServerClient:
+                c = codex_client.CodexAppServerClient(sys.executable)
+                c.telemetry = codex_client.TelemetryStore(root / "telemetry.jsonl")
+                c.settings = SettingsStore(root / "settings.json")
+                c._jobs_path = root / "jobs.json"
+                c._jobs.clear()
+                c._finished_jobs.clear()
+                c._job_events.clear()
+                pstore = ProviderStore(root / "providers.json")
+                pstore.upsert({
+                    "id": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "base_url": "https://api.deepseek.com",
+                    "api_key": "sk-ds-persist-9999",
+                    "models": ["deepseek-chat"],
+                })
+                c.providers = ProviderManager(store=pstore, telemetry=c.telemetry)
+                return c
+
+            def fake_sse_reply(text: str):
+                lines = [
+                    f"data: {json.dumps({'choices': [{'delta': {'content': text}}]})}\n".encode("utf-8"),
+                    b"data: [DONE]\n",
+                ]
+                class Resp:
+                    def __iter__(self): return iter(lines)
+                    def __enter__(self): return self
+                    def __exit__(self, *args): return False
+                return Resp()
+
+            c1 = build_client()
+            with mock.patch("codex_mcp.providers.urllib.request.urlopen", return_value=fake_sse_reply("Turn 1 answer.")):
+                res1 = c1.ask(prompt="Start multi-turn", cwd=str(repo), model="deepseek/deepseek-chat", session_key="persist-demo")
+            c1.shutdown()
+
+            # Recreate client/ProviderManager cleanly (simulates MCP server restart)
+            c2 = build_client()
+            try:
+                seen_msgs: list[list[dict]] = []
+                def fake_sse_followup(req, timeout=None, context=None):
+                    seen_msgs.append(json.loads(req.data.decode("utf-8"))["messages"])
+                    return fake_sse_reply("Turn 2 answer.")
+
+                # Resuming via explicit thread_id or session_key works seamlessly after restart
+                with mock.patch("codex_mcp.providers.urllib.request.urlopen", side_effect=fake_sse_followup):
+                    res2 = c2.ask(prompt="Continue multi-turn", cwd=str(repo), model="deepseek/deepseek-chat", session_key="persist-demo")
+                self.assertEqual(res2["thread_id"], res1["thread_id"])
+                self.assertEqual(len(seen_msgs[0]), 4)
+                self.assertEqual(seen_msgs[0][0]["role"], "system")
+                self.assertEqual(seen_msgs[0][2]["content"], "Turn 1 answer.")
+
+                # Persisted official thread mapping recovers transparently if thread/resume reports unresumable
+                with c2._state_lock:
+                    c2._ensure_sessions_loaded_locked()
+                    scope = c2._session_scope_key("codex", str(repo), "official-demo")
+                    c2._session_threads[scope] = "stale-official-tid"
+                    c2._session_meta[scope] = {"thread_id": "stale-official-tid", "updated_at": time.time(), "ephemeral": False}
+                    c2._save_sessions_locked()
+
+                seen_thread_ids: list[str | None] = []
+                def fake_exec_turn(*, thread_id=None, **kwargs):
+                    seen_thread_ids.append(thread_id)
+                    if thread_id == "stale-official-tid":
+                        raise RuntimeError("Thread 'stale-official-tid' is not active or could not be resumed: missing")
+                    return {"status": "completed", "thread_id": "fresh-official-tid", "turn_id": "t1", "model": "gpt-6.2-sol", "reasoning_effort": "medium", "sandbox": "workspace-write", "cwd": str(repo), "duration_ms": 10, "token_usage": None, "text": "Recovered."}
+
+                with mock.patch.object(c2, "_execute_turn", side_effect=fake_exec_turn):
+                    rec_res = c2.run_task(prompt="Work after restart", cwd=str(repo), session_key="official-demo")
+                self.assertEqual(seen_thread_ids, ["stale-official-tid", None])
+                self.assertEqual(rec_res["thread_id"], "fresh-official-tid")
+            finally:
+                c2.shutdown()
 
 
 if __name__ == "__main__":
